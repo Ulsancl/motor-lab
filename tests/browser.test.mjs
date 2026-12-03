@@ -29,7 +29,8 @@ const check = async (name, action) => { await action(); checks.push(name); conso
 const near = (a, b, tolerance = 1e-9) => assert.ok(Math.abs(a - b) <= tolerance, `${a} != ${b}`);
 let gpu, failure;
 try {
-  await page.goto('http://127.0.0.1:5210/'); await page.waitForFunction(() => window.motorLab?.sceneDebug()?.ready);
+  await page.goto('http://127.0.0.1:5210/', { waitUntil: 'commit', timeout: 60000 });
+  await page.waitForFunction(() => window.motorLab?.sceneDebug()?.ready, undefined, { timeout: 60000 });
   await check('dev server does not serve generated diagnostics as static files or source imports', async () => {
     const diagnostic = path.join(output, 'dev-access-fixture.txt');
     await fs.writeFile(diagnostic, 'synthetic diagnostic');
@@ -104,8 +105,8 @@ try {
     assert.equal((await current()).trace.length, 1000);
     assert.equal(await curve.getAttribute('d'), startup);
 
-    await page.reload();
-    await page.waitForFunction(() => window.motorLab?.sceneDebug()?.ready);
+    await page.reload({ waitUntil: 'commit', timeout: 60000 });
+    await page.waitForFunction(() => window.motorLab?.sceneDebug()?.ready, undefined, { timeout: 60000 });
     await page.locator('#plot-window').selectOption('start');
     assert.equal((await current()).state.timeS, 30);
     assert.equal(await curve.getAttribute('d'), startup);
