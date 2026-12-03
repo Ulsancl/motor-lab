@@ -32,7 +32,7 @@ function mountBudget() {
         </div>`).join('')}
     </dl>
     <p class="power-budget-note">전원 입력은 손실·부하와 두 저장 변화율의 합입니다. 음의 입력은 전원의 흡수, 음의 저장 변화율은 에너지 방출을 뜻합니다.</p>`;
-  document.querySelector('.workbench .metrics').after(card);
+  document.querySelector('.workbench .timeline').after(card);
   const select = selector => card.querySelector(selector);
   return {
     condition: select('.power-budget-condition'),

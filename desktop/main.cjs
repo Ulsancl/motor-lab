@@ -10,7 +10,7 @@ const APP_URL = 'app://motor/';
 const APP_NAME = 'Motor Lab';
 const APP_ID = 'com.motorlab.app';
 const { MAX_PROJECT_BYTES } = require('../src/project-input.js');
-const mime = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
+const mime = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.glb': 'model/gltf-binary',
   '.css': 'text/css; charset=utf-8', '.json': 'application/json; charset=utf-8',
   '.svg': 'image/svg+xml', '.png': 'image/png', '.txt': 'text/plain; charset=utf-8' };
 let mainWindow, calculationBusy = false, nativeBusy = 0, closePrompt = false;

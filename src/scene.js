@@ -5,6 +5,7 @@ import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js';
 import { GEOMETRY_SI as G, COMPONENTS, DEFAULT_VIEW, sampleCommutation, COIL_LEAD_ROUTES, coilWindingPoints, EXTERNAL_LEADS, radialPoint, TAU } from './geometry.js';
 import { BEARING_DETAIL as B, motorBearingKinematics, bearingRaceGeometry, revolvedProfileGeometry, brushGuideGeometry } from './mechanical-geometry.js';
 import { sleeveGeometry, windingTube } from './scene-geometry.js';
+import { BEARING_ASSET_NODES, loadMotorAsset } from './motor-asset.js';
 import './scene.css';
 
 const V = a => new THREE.Vector3(...a);
@@ -34,6 +35,7 @@ function rounded(points, radius = .003) {
 export class MotorScene {
   constructor(container, { onSelect = () => {}, onCameraChange = () => {} } = {}) {
     this.container = container; this.onSelect = onSelect; this.onCameraChange = onCameraChange;
+    this.assetStatus = 'loading';
     this.view = structuredClone(DEFAULT_VIEW); this.components = new Map(); this.geometries = new Set(); this.materials = new Set(); this.textures = new Set();
     this.covers = []; this.explodedParts = []; this.segments = []; this.leadMeshes = []; this.arrowSets = []; this.bearings = []; this.instances = []; this.rotationIntegralRad = 0; this.disposed = false; this.updating = false;
     this.scene = new THREE.Scene();
@@ -42,7 +44,7 @@ export class MotorScene {
     this.camera = new THREE.PerspectiveCamera(36, 1, .0005, 10);
     this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 1.7)); this.renderer.outputColorSpace = THREE.SRGBColorSpace;
-    this.renderer.toneMapping = THREE.ACESFilmicToneMapping; this.renderer.toneMappingExposure = 1.12;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping; this.renderer.toneMappingExposure = 1.03;
     this.renderer.shadowMap.enabled = true; this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.localClippingEnabled = true;
     // The cut plane stays fixed while the complete inner race turns behind it.
@@ -55,11 +57,12 @@ export class MotorScene {
     this.controlChange = () => { if (!this.updating && !this.disposed) { this.render(); this.onCameraChange(this.getCameraState()); } };
     this.controls.addEventListener('change', this.controlChange);
     const room = new RoomEnvironment(), pmrem = new THREE.PMREMGenerator(this.renderer);
-    this.environment = pmrem.fromScene(room, .035); this.scene.environment = this.environment.texture; this.scene.environmentIntensity = .9; room.dispose(); pmrem.dispose();
-    this.scene.add(new THREE.HemisphereLight(0xc9e9f7, 0x192c38, 1.65));
-    const key = new THREE.DirectionalLight(0xffeccd, 3.2); key.position.set(-.12, .6, .38); key.castShadow = true; key.shadow.mapSize.set(2048, 2048);
+    this.environment = pmrem.fromScene(room, .035); this.scene.environment = this.environment.texture; this.scene.environmentIntensity = .88; room.dispose(); pmrem.dispose();
+    this.scene.add(new THREE.HemisphereLight(0xdceeff, 0x314751, 1.06));
+    const key = new THREE.DirectionalLight(0xffead1, 2.55); key.position.set(-.19, .51, .29); key.castShadow = true; key.shadow.mapSize.set(2048, 2048);
     Object.assign(key.shadow.camera, { left: -.3, right: .3, top: .25, bottom: -.25, near: .05, far: 1.5 }); key.shadow.bias = -.0001; key.shadow.normalBias = .00015; this.scene.add(key);
-    const rim = new THREE.DirectionalLight(0x8dcde8, 2.8); rim.position.set(.3, .3, -.45); this.scene.add(rim);
+    const rim = new THREE.DirectionalLight(0x96d9f5, 2.05); rim.position.set(.34, .26, -.39); this.scene.add(rim);
+    const fill = new THREE.DirectionalLight(0xd5ebff, .54); fill.position.set(.04, .16, .44); this.scene.add(fill);
     this.root = new THREE.Group(); this.scene.add(this.root); this.rotor = new THREE.Group(); this.rotor.position.y = G.axisY; this.root.add(this.rotor);
     this.createMaterials(); this.buildStator(); this.buildRotor(); this.buildContacts(); this.buildBench(); this.buildStage(); this.buildField(); this.buildOverlay();
     this.root.traverse(object => {
@@ -75,6 +78,87 @@ export class MotorScene {
     this.renderer.domElement.addEventListener('pointerdown', this.pointerDown); this.renderer.domElement.addEventListener('pointerup', this.pointerUp);
     this.resizeObserver = new ResizeObserver(() => this.resize()); this.resizeObserver.observe(container);
     this.applyView(); this.resize(); this.resetCamera();
+    this.assetMessage = document.createElement('span');
+    this.assetMessage.className = 'motor-asset-status';
+    this.assetMessage.textContent = '3D 모델 불러오는 중';
+    this.overlay.append(this.assetMessage);
+    this.loadBench();
+  }
+
+  async loadBench() {
+    const covers = new Map(this.covers.map(({ front }) => [`${front.parent.name}--cover`, front]));
+    const parts = [...this.components].filter(([id]) => !id.startsWith('bearing-'));
+    try {
+      const names = [...parts.map(([id]) => id), ...covers.keys(), ...BEARING_ASSET_NODES];
+      const asset = await loadMotorAsset(names);
+      if (this.disposed) {
+        const meshes = new Set();
+        for (const node of asset.values()) node.traverse(child => { if (child.isMesh) meshes.add(child); });
+        for (const mesh of meshes) { mesh.geometry.dispose(); mesh.material.dispose(); }
+        return;
+      }
+      const install = (name, target, partId) => {
+        const model = asset.get(name).clone();
+        model.traverse(child => {
+          if (!child.isMesh) return;
+          child.material = child.material.clone();
+          this.materials.add(child.material);
+          this.geometries.add(child.geometry);
+          child.userData.partId = partId;
+          child.castShadow = true;
+          child.receiveShadow = true;
+        });
+        target.add(model);
+        return model;
+      };
+      for (const [name, front] of covers) {
+        for (const child of front.children) child.visible = false;
+        const source = asset.get(name);
+        source.removeFromParent();
+        install(name, front, front.parent.name);
+      }
+      for (const [id, { node }] of parts) {
+        for (const child of node.children) {
+          if (![...covers.values()].includes(child) && !child.userData.nonPickable) child.visible = false;
+          if (id === 'test-base' && child.userData.nonPickable) child.visible = false;
+        }
+        install(id, node, id);
+      }
+      for (const bearing of this.bearings) {
+        const { id, assembly, inner, cage, balls, bars, clipped } = bearing;
+        for (const mesh of clipped) mesh.visible = false;
+        for (const child of cage.children) if (child !== bars) child.visible = false;
+        const innerModel = install('bearing-inner-race', inner, id);
+        const outerModel = install('bearing-outer-race', assembly, id);
+        install('bearing-cage', cage, id);
+        bearing.clippingMeshes = [];
+        for (const model of [innerModel, outerModel]) {
+          model.traverse(mesh => { if (mesh.isMesh) bearing.clippingMeshes.push(mesh); });
+        }
+        for (const [name, target] of [['bearing-ball', balls], ['bearing-bar', bars]]) {
+          asset.get(name).traverse(mesh => {
+            if (!mesh.isMesh) return;
+            target.geometry = mesh.geometry;
+            target.material = mesh.material.clone();
+            this.materials.add(target.material);
+            this.geometries.add(target.geometry);
+          });
+        }
+        bearing.cut = undefined;
+      }
+      this.assetStatus = 'loaded';
+      this.assetMessage.hidden = true;
+      this.highlightedPart = null;
+      this.applyView();
+      this.highlight(this.view.selectedPart);
+      this.render();
+    } catch (error) {
+      if (this.disposed) return;
+      this.assetStatus = 'fallback';
+      this.assetError = error.message;
+      this.assetMessage.textContent = '3D 모델 로드 실패 · 기본 구조 표시';
+      this.render();
+    }
   }
   material(values) { const m = new THREE.MeshStandardMaterial({ side: THREE.DoubleSide, ...values }); this.materials.add(m); return m; }
   finishTexture(size, sample) {
@@ -227,17 +311,13 @@ export class MotorScene {
     if (!Number.isFinite(angleRad)) throw new TypeError('Rotation must be finite');
     this.rotationIntegralRad = angleRad;
   }
-  advanceRotation(angleDeltaRad) {
-    if (!Number.isFinite(angleDeltaRad)) throw new TypeError('Rotation increment must be finite');
-    this.rotationIntegralRad += angleDeltaRad;
-  }
   updateBearings(cut) {
     const matrix = new THREE.Matrix4();
     for (const bearing of this.bearings) {
       const phase = motorBearingKinematics({ angleRad: this.rotationIntegralRad, omegaRadS: this.snapshot?.omegaRadS ?? 0 }); bearing.phase = phase;
       bearing.inner.rotation.x = this.snapshot?.angleRad ?? 0; bearing.cage.rotation.x = phase.cageAngle;
       if (bearing.cut !== cut) {
-        for (const mesh of bearing.clipped) { mesh.material.clippingPlanes = cut ? [this.bearingCutPlane] : []; mesh.material.clipShadows = true; mesh.material.needsUpdate = true; }
+        for (const mesh of bearing.clippingMeshes ?? bearing.clipped) { mesh.material.clippingPlanes = cut ? [this.bearingCutPlane] : []; mesh.material.clipShadows = true; mesh.material.needsUpdate = true; }
         bearing.cut = cut;
       }
       for (const cap of bearing.caps) cap.visible = cut;
@@ -643,7 +723,7 @@ export class MotorScene {
     this.endInspection();
     if (preset === 'commutator') return this.focusPart('segment-1', { preset: true });
     if (preset === 'output') return this.focusPart('load-rotor', { preset: true });
-    this.focusContext = null; return this.fit(this.visiblePoints(), preset === 'front' ? [0, .12, 1] : [-.72, .44, 1]);
+    this.focusContext = null; return this.fit(this.visiblePoints(), preset === 'front' ? [0, .18, 1] : [-.68, .54, 1]);
   }
   focusPart(id, { preset = false } = {}) {
     this.endInspection();
@@ -706,7 +786,8 @@ export class MotorScene {
   getComponents() { return COMPONENTS.map(p => ({ ...p })); }
   getDebug() {
     this.root.updateMatrixWorld(true);
-    return { ready: !!this.snapshot, componentCount: this.components.size,
+    return { ready: !!this.snapshot && this.assetStatus !== 'loading', componentCount: this.components.size,
+      assetStatus: this.assetStatus, assetError: this.assetError ?? null, observationTimeS: this.snapshot?.timeS,
       inspection: this.getInspection(),
       rotationIntegralRad: this.rotationIntegralRad,
       bearings: this.bearings.map(b => {
@@ -746,7 +827,7 @@ export class MotorScene {
       camera: this.getCameraState(), drawCalls: this.renderer.info.render.calls, triangles: this.renderer.info.render.triangles, renderFrame: this.renderer.info.render.frame };
   }
   resize() { if (this.disposed) return; this.width = Math.max(1, this.container.clientWidth); this.height = Math.max(1, this.container.clientHeight); this.renderer.setSize(this.width, this.height, false); this.camera.aspect = this.width / this.height; this.camera.updateProjectionMatrix(); this.render(); }
-  render() { if (this.disposed) return; this.camera.updateMatrixWorld(); this.layoutLabels(); this.renderer.render(this.scene, this.camera); }
+  render() { if (this.disposed || this.assetStatus === 'loading') return; this.camera.updateMatrixWorld(); this.layoutLabels(); this.renderer.render(this.scene, this.camera); }
   dispose() {
     if (this.disposed) return; this.disposed = true; this.resizeObserver.disconnect(); this.controls.removeEventListener('change', this.controlChange); this.controls.dispose();
     this.renderer.domElement.removeEventListener('pointerdown', this.pointerDown); this.renderer.domElement.removeEventListener('pointerup', this.pointerUp);
