@@ -91,6 +91,26 @@ try {
     await advance(1); const end = await current(); near(end.state.timeS, .01); assert.equal((await guide()).status, 'completed');
     assert.equal(end.snapshot.powerW.load, 0); assert.equal(end.state.energyJ.load, 0); assert.ok(end.state.energyJ.copper > 0);
   });
+
+  await check('the first 20 ms graph retains its startup curve after trace compaction and reload', async () => {
+    await load(createProject({ state: createExperiment({ voltageV: 12 }, { locked: true }) }));
+    await advance(15);
+    await page.locator('#plot-window').selectOption('start');
+    const curve = page.locator('#plot-current path:not([stroke-dasharray])');
+    const startup = await curve.getAttribute('d');
+    assert.equal((startup.match(/L/g) ?? []).length, 40);
+
+    await advance(15);
+    assert.equal((await current()).trace.length, 1000);
+    assert.equal(await curve.getAttribute('d'), startup);
+
+    await page.reload();
+    await page.waitForFunction(() => window.motorLab?.sceneDebug()?.ready);
+    await page.locator('#plot-window').selectOption('start');
+    assert.equal((await current()).state.timeS, 30);
+    assert.equal(await curve.getAttribute('d'), startup);
+    await page.locator('#plot-window').selectOption('all');
+  });
   await check('manual conditions interrupt active guidance and undo restores the entire previous observation', async () => {
     await choose('startup'); await advance(.1); await page.locator('#voltage').fill('8'); await page.locator('#apply-settings').click(); assert.equal((await guide()).status, 'interrupted');
     const before = await project(), previousGuide = await guide(); await page.locator('#new-project').click(); assert.equal((await current()).state.timeS, 0);
