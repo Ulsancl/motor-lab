@@ -212,6 +212,7 @@ const CURRENT_SCALE = 6;
 const SPEED_SCALE = 300;
 const CACHE_LIMIT = 128;
 const transitionCache = new Map();
+const STEP_OUTPUT_ROWS = [1, 2, 6, 7, 8, 9];
 
 function identity() {
   const result = new Float64Array(N * N);
@@ -219,16 +220,29 @@ function identity() {
   return result;
 }
 
-function multiply(a, b) {
-  const result = new Float64Array(N * N);
+// Each row depends on a prefix of [1, i, w, i², iw, w²].
+// Integral rows can also retain their own integral through the diagonal.
+const MOMENT_COLUMNS = [1, 3, 3, 6, 6, 6, 3, 3, 6, 6];
+const FIRST_INTEGRAL_ROW = 6;
+
+function multiplyInto(result, a, b) {
+  result.fill(0);
   for (let row = 0; row < N; row++) {
-    for (let k = 0; k < N; k++) {
-      const v = a[row * N + k];
+    const offset = row * N;
+    const columns = MOMENT_COLUMNS[row];
+    for (let k = 0; k < columns; k++) {
+      const v = a[offset + k];
       if (v === 0) continue;
-      for (let col = 0; col < N; col++) result[row * N + col] += v * b[k * N + col];
+      const otherOffset = k * N;
+      for (let col = 0; col < MOMENT_COLUMNS[k]; col++) result[offset + col] += v * b[otherOffset + col];
+    }
+    if (row >= FIRST_INTEGRAL_ROW) {
+      const v = a[offset + row];
+      if (v === 0) continue;
+      for (let col = 0; col < columns; col++) result[offset + col] += v * b[offset + col];
+      result[offset + row] = v * b[offset + row];
     }
   }
-  return result;
 }
 
 function synchronizeMoments(matrix) {
@@ -285,8 +299,12 @@ function transition(settings, locked, dt) {
   for (let i = 0; i < m.length; i++) m[i] /= divisor;
   let result = identity();
   let term = identity();
+  let scratch = new Float64Array(N * N);
   for (let k = 1; k <= 18; k++) {
-    term = multiply(term, m);
+    multiplyInto(scratch, term, m);
+    const previous = term;
+    term = scratch;
+    scratch = previous;
     for (let i = 0; i < term.length; i++) {
       term[i] /= k;
       result[i] += term[i];
@@ -294,7 +312,10 @@ function transition(settings, locked, dt) {
   }
   synchronizeMoments(result);
   for (let k = 0; k < squarings; k++) {
-    result = multiply(result, result);
+    multiplyInto(scratch, result, result);
+    const previous = result;
+    result = scratch;
+    scratch = previous;
     synchronizeMoments(result);
   }
   transitionCache.set(key, result);
@@ -313,7 +334,7 @@ export function step(state, dt) {
   const w = state.omegaRadS / SPEED_SCALE;
   const initial = [1, i, w, i ** 2, i * w, w ** 2];
   const final = new Float64Array(N);
-  for (let row = 1; row < N; row++) {
+  for (const row of STEP_OUTPUT_ROWS) {
     for (let col = 0; col < initial.length; col++) final[row] += matrix[row * N + col] * initial[col];
   }
   const deltaEnergyJ = {
