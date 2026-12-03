@@ -323,6 +323,9 @@ function transition(settings, locked, dt) {
   return result;
 }
 
+const stepInitial = new Float64Array(6);
+const stepFinal = new Float64Array(N);
+
 export function step(state, dt) {
   assertValidState(state);
   numberIn(dt, 0, MAX_STEP_SECONDS, 'dt');
@@ -332,26 +335,39 @@ export function step(state, dt) {
   const matrix = transition(state.settings, state.locked, dt);
   const i = state.currentA / CURRENT_SCALE;
   const w = state.omegaRadS / SPEED_SCALE;
-  const initial = [1, i, w, i ** 2, i * w, w ** 2];
-  const final = new Float64Array(N);
-  for (const row of STEP_OUTPUT_ROWS) {
-    for (let col = 0; col < initial.length; col++) final[row] += matrix[row * N + col] * initial[col];
+  stepInitial[0] = 1;
+  stepInitial[1] = i;
+  stepInitial[2] = w;
+  stepInitial[3] = i ** 2;
+  stepInitial[4] = i * w;
+  stepInitial[5] = w ** 2;
+  for (let index = 0; index < STEP_OUTPUT_ROWS.length; index++) {
+    const row = STEP_OUTPUT_ROWS[index];
+    const offset = row * N;
+    let sum = 0;
+    for (let col = 0; col < 6; col++) sum += matrix[offset + col] * stepInitial[col];
+    stepFinal[row] = sum;
   }
   const deltaEnergyJ = {
-    supply: zero(state.settings.voltageV * CURRENT_SCALE * final[6]),
-    copper: zero((state.settings.resistanceOhm ?? R) * CURRENT_SCALE ** 2 * final[8]),
-    friction: zero(B * SPEED_SCALE ** 2 * final[9]),
-    load: zero(state.settings.loadCoefficient * SPEED_SCALE ** 2 * final[9]),
+    supply: zero(state.settings.voltageV * CURRENT_SCALE * stepFinal[6]),
+    copper: zero((state.settings.resistanceOhm ?? R) * CURRENT_SCALE ** 2 * stepFinal[8]),
+    friction: zero(B * SPEED_SCALE ** 2 * stepFinal[9]),
+    load: zero(state.settings.loadCoefficient * SPEED_SCALE ** 2 * stepFinal[9]),
   };
   const next = {
     ...state,
     settings: { ...state.settings },
     timeS,
-    currentA: zero(CURRENT_SCALE * final[1]),
-    omegaRadS: zero(SPEED_SCALE * final[2]),
-    angleRad: wrapPhase(state.angleRad + SPEED_SCALE * final[7]),
-    energyJ: Object.fromEntries(ENERGY_KEYS.map(key => [key, zero(state.energyJ[key] + deltaEnergyJ[key])])),
+    currentA: zero(CURRENT_SCALE * stepFinal[1]),
+    omegaRadS: zero(SPEED_SCALE * stepFinal[2]),
+    angleRad: wrapPhase(state.angleRad + SPEED_SCALE * stepFinal[7]),
+    energyJ: {
+      supply: zero(state.energyJ.supply + deltaEnergyJ.supply),
+      copper: zero(state.energyJ.copper + deltaEnergyJ.copper),
+      friction: zero(state.energyJ.friction + deltaEnergyJ.friction),
+      load: zero(state.energyJ.load + deltaEnergyJ.load),
+    },
   };
   assertValidState(next);
-  return { state: next, interval: { durationS: dt, angleDeltaRad: zero(SPEED_SCALE * final[7]), deltaEnergyJ } };
+  return { state: next, interval: { durationS: dt, angleDeltaRad: zero(SPEED_SCALE * stepFinal[7]), deltaEnergyJ } };
 }
