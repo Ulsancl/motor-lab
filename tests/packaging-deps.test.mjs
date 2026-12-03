@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -18,14 +19,15 @@ test('packaging archives can be extracted from disk and the node-gyp download st
   const archive = path.join(root, 'headers.tgz');
   await mkdir(path.join(root, 'include'));
   await writeFile(path.join(root, 'include/version.h'), '/* header */\n');
-  await writeFile(path.join(root, 'include/skip.txt'), 'excluded');
+  // Exercise backpressure across multiple chunks, as in a real header download.
+  await writeFile(path.join(root, 'include/skip.txt'), randomBytes(256 * 1024));
   await builder('tar').create({ cwd: root, file: archive, gzip: true }, ['include']);
   for (const mode of ['file', 'stream']) {
     const cwd = path.join(root, mode);
     await mkdir(cwd);
     const options = { cwd, strip: 1, filter: name => name.endsWith('.h') };
     if (mode === 'file') await gyp('tar').extract({ ...options, file: archive });
-    else await pipeline(createReadStream(archive), gyp('tar').extract(options));
+    else await pipeline(createReadStream(archive, { highWaterMark: 4096 }), gyp('tar').extract(options));
     assert.equal(await readFile(path.join(cwd, 'version.h'), 'utf8'), '/* header */\n');
     await assert.rejects(readFile(path.join(cwd, 'skip.txt')), { code: 'ENOENT' });
   }
