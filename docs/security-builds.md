@@ -6,6 +6,8 @@
 
 ## 정식 Windows 배포
 
+패키징 도구는 tar 8.1.0을 사용합니다. node-gyp 12.4.0은 헤더를 내려받을 때 tar 7 방식의 쓰기 스트림을 요청합니다. 개발 의존성 `scripts/node-gyp-tar`가 이 호출을 tar 8의 `input`으로 연결합니다. `npm test`는 실제 패키징 의존성으로 압축한 파일을 디스크와 스트림에서 각각 풀어 헤더와 필터 결과를 확인합니다.
+
 1. 신뢰할 수 있는 Windows 릴리스 환경에 유효한 Authenticode 코드 서명 자격 증명을 준비합니다. electron-builder가 지원하는 서명 환경을 구성하고, 게시자 인증서의 지문을 `MOTOR_SIGNER_THUMBPRINT`에 지정합니다.
 2. `npm run package:desktop:signed`를 실행합니다. 이 명령은 패키징에 코드 서명을 요구하고, 설치 EXE와 내부 Motor Lab EXE 모두의 포함 서명, 게시자 지문, 타임스탬프를 검사한 뒤 체크섬과 함께 게시 폴더로 옮깁니다.
 3. 배포본을 별도로 검사하려면 신뢰할 수 있는 경로에서 제공된 게시자 지문으로 Windows PowerShell에서 `scripts/verify-signature.ps1 -Path <설치 EXE> -ExpectedThumbprint <지문>`을 실행합니다. SHA-256은 내려받은 파일의 바이트 일치 여부를 확인하는 데 사용합니다.

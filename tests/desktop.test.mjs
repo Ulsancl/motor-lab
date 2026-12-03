@@ -438,7 +438,8 @@ try {
     await page?.evaluate(() => window.motorDesktop?.setBusy(false)).catch(() => {});
     await closeNormally().catch(error => { failure ??= error; process.exitCode = 1; });
   }
-  if (packaged) await fs.rm(testBundle, { recursive: true, force: true });
+  // Windows can briefly retain a DLL handle after the Electron process exits.
+  if (packaged) await fs.rm(testBundle, { recursive: true, force: true, maxRetries: 8, retryDelay: 150 });
   await fs.writeFile(path.join(output, 'result.json'), JSON.stringify({ status: failure ? 'FAILED' : 'PASSED', version: expectedVersion,
     packaged, executablePath, profile, evidence, checks, errors, remoteRequests, processes, windowRestoration, gpu,
     ...(failure ? { failure: failure.message } : {}) }, null, 2));

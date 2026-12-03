@@ -10,7 +10,7 @@
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 5209 --strictPort",
     "build": "node scripts/build-web.mjs",
-    "test": "node --test tests/model.test.mjs tests/geometry.test.mjs tests/project.test.mjs tests/trace.test.mjs tests/atomic-save.test.mjs tests/detail-model.test.mjs tests/scene-detail.test.mjs tests/safe-files.test.mjs tests/experiment-controls.test.mjs tests/bounded-read.test.mjs",
+    "test": "node --test tests/model.test.mjs tests/geometry.test.mjs tests/project.test.mjs tests/trace.test.mjs tests/atomic-save.test.mjs tests/detail-model.test.mjs tests/scene-detail.test.mjs tests/safe-files.test.mjs tests/experiment-controls.test.mjs tests/bounded-read.test.mjs tests/packaging-deps.test.mjs",
     "test:browser": "node tests/browser.test.mjs",
     "desktop": "node scripts/desktop.mjs start",
     "package:desktop": "node scripts/desktop.mjs package",
@@ -25,14 +25,21 @@
   "devDependencies": {
     "@electron/fuses": "1.8.0",
     "electron": "44.11.1",
-    "electron-builder": "26.15.3",
+    "electron-builder": "26.18.1",
     "playwright": "1.63.0",
+    "tar": "file:scripts/node-gyp-tar",
     "vite": "7.3.8"
   },
   "engines": {
     "node": ">=24.19.0"
   },
   "overrides": {
-    "minimatch@>=7 <11.0.1": "^11.0.8"
+    "minimatch@>=7 <11.0.1": "^11.0.8",
+    "app-builder-lib@26.18.1": {
+      "tar": "8.1.0"
+    },
+    "node-gyp@12.4.0": {
+      "tar": "$tar"
+    }
   }
 }

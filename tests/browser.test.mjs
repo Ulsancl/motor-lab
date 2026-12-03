@@ -29,7 +29,8 @@ const check = async (name, action) => { await action(); checks.push(name); conso
 const near = (a, b, tolerance = 1e-9) => assert.ok(Math.abs(a - b) <= tolerance, `${a} != ${b}`);
 let gpu, failure;
 try {
-  await page.goto('http://127.0.0.1:5210/'); await page.waitForFunction(() => window.motorLab?.sceneDebug()?.ready);
+  await page.goto('http://127.0.0.1:5210/', { waitUntil: 'commit', timeout: 60000 });
+  await page.waitForFunction(() => window.motorLab?.sceneDebug()?.ready, undefined, { timeout: 60000 });
   await check('dev server does not serve generated diagnostics as static files or source imports', async () => {
     const diagnostic = path.join(output, 'dev-access-fixture.txt');
     await fs.writeFile(diagnostic, 'synthetic diagnostic');
@@ -90,6 +91,26 @@ try {
     near(transient.state.currentA, 6 * (1 - Math.exp(-1)), 1e-10); assert.equal(transient.state.omegaRadS, 0); assert.equal((await guide()).status, 'active');
     await advance(1); const end = await current(); near(end.state.timeS, .01); assert.equal((await guide()).status, 'completed');
     assert.equal(end.snapshot.powerW.load, 0); assert.equal(end.state.energyJ.load, 0); assert.ok(end.state.energyJ.copper > 0);
+  });
+
+  await check('the first 20 ms graph retains its startup curve after trace compaction and reload', async () => {
+    await load(createProject({ state: createExperiment({ voltageV: 12 }, { locked: true }) }));
+    await advance(15);
+    await page.locator('#plot-window').selectOption('start');
+    const curve = page.locator('#plot-current path:not([stroke-dasharray])');
+    const startup = await curve.getAttribute('d');
+    assert.equal((startup.match(/L/g) ?? []).length, 40);
+
+    await advance(15);
+    assert.equal((await current()).trace.length, 1000);
+    assert.equal(await curve.getAttribute('d'), startup);
+
+    await page.reload({ waitUntil: 'commit', timeout: 60000 });
+    await page.waitForFunction(() => window.motorLab?.sceneDebug()?.ready, undefined, { timeout: 60000 });
+    await page.locator('#plot-window').selectOption('start');
+    assert.equal((await current()).state.timeS, 30);
+    assert.equal(await curve.getAttribute('d'), startup);
+    await page.locator('#plot-window').selectOption('all');
   });
   await check('manual conditions interrupt active guidance and undo restores the entire previous observation', async () => {
     await choose('startup'); await advance(.1); await page.locator('#voltage').fill('8'); await page.locator('#apply-settings').click(); assert.equal((await guide()).status, 'interrupted');

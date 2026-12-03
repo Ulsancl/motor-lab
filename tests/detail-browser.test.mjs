@@ -185,7 +185,8 @@ try {
     await select('bearing-front'); await page.locator('#focus-part').click(); const focusedCamera = await camera(); assert.notDeepEqual(focusedCamera, manual);
     const saved = await project(); await page.clock.runFor(300); const downloadEvent = page.waitForEvent('download'); await page.locator('#save-project').click();
     const filename = path.join(output, 'detail-observation.motor.json'); await (await downloadEvent).saveAs(filename); assert.deepEqual(JSON.parse(await readFile(filename, 'utf8')), saved);
-    await page.locator('#new-project').click(); await page.locator('#project-file').setInputFiles(filename); await page.clock.runFor(100);
+    await page.locator('#new-project').click(); await page.locator('#project-file').setInputFiles(filename);
+    await page.waitForFunction(() => document.querySelector('#project-file').files.length === 0);
     assert.deepEqual(await project(), saved); cameraNear(await camera(), focusedCamera); await page.clock.runFor(300);
     assert.equal((await state()).running, false); const previousDocumentId = await page.evaluate(() => window.__detailDocumentId);
     await page.clock.resume(); await page.reload({ waitUntil: 'commit', timeout: 60000 }); await ready(previousDocumentId); assert.equal((await state()).running, false);

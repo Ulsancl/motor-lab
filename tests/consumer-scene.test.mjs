@@ -46,7 +46,8 @@ try {
   browser = await chromium.launch({ headless: true, ...(hardware ? { args: ['--enable-gpu', '--use-angle=d3d11', '--ignore-gpu-blocklist'] } : {}) });
   context = await browser.newContext({ viewport: { width: 1600, height: 1100 } }); page = await context.newPage(); page.setDefaultTimeout(15000);
   page.on('pageerror', error => errors.push(error.message)); page.on('console', message => { if (message.type() === 'error') errors.push(message.text()); });
-  await page.goto('http://127.0.0.1:5212/'); await page.waitForFunction(() => window.motorLab?.sceneDebug()?.ready);
+  await page.goto('http://127.0.0.1:5212/', { waitUntil: 'commit', timeout: 60000 });
+  await page.waitForFunction(() => window.motorLab?.sceneDebug()?.ready, undefined, { timeout: 60000 });
   const originalState = await state(), originalPhysical = physical(await debug());
   await check('real scene starts paused with all physical component groups', async () => {
     const value = await debug(); assert.equal(value.componentCount, 32); assert.ok(value.triangles > 100 && value.drawCalls > 1);

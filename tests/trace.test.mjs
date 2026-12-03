@@ -99,15 +99,18 @@ test('imported off-grid observations and later settings-change anchors are not m
 test('bounded history prioritizes initial and settings anchors while retaining actual samples only', () => {
   let state = createExperiment({ voltageV: 12 }), trace = [snapshotTrace(state)];
   ({ state, trace } = advanceObservation(state, trace, 15, 0));
+  const startup = trace.filter(point => point.timeS <= .02);
+  assert.equal(startup.length, 41);
   state = reconfigureExperiment(state, { voltageV: 3 }); trace = appendTrace(trace, state);
   const changed = snapshotTrace(state), anchor = state.timeS;
   for (let index = 0; index < 3; index++) ({ state, trace } = advanceObservation(state, trace, 15, anchor));
   assert.equal(trace.length, 1000);
-  assert.equal(trace[0].timeS, 0);
+  assert.deepEqual(trace.filter(point => point.timeS <= .02), startup);
   assert.deepEqual(trace.find(point => point.timeS === anchor), changed);
   assert.deepEqual(trace.at(-1), snapshotTrace(state));
   assert.ok(trace.every((point, index) => !index || point.timeS > trace[index - 1].timeS));
-  parseProject(serializeProject(createProject({ state, trace })));
+  const saved = parseProject(serializeProject(createProject({ state, trace })));
+  assert.deepEqual(saved.trace, trace);
 
   // More than capacity worth of user changes cannot all fit; keep the first
   // observation and the latest changes without exceeding the file contract.

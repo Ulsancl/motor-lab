@@ -3,11 +3,14 @@ import { snapshotTrace, MAX_TRACE_SAMPLES } from './project.js';
 
 const sameSettings = (a, b) => a.voltageV === b.voltageV && a.loadCoefficient === b.loadCoefficient;
 const timeTolerance = time => 8 * Number.EPSILON * Math.max(1, Math.abs(time));
+const STARTUP_SAMPLE_INTERVAL_S = .0005;
+const STARTUP_SAMPLE_COUNT = 40;
+const STARTUP_WINDOW_S = STARTUP_SAMPLE_INTERVAL_S * STARTUP_SAMPLE_COUNT;
 
 function boundedTrace(trace, anchorTime = null) {
   if (trace.length <= MAX_TRACE_SAMPLES) return trace;
-  // Preserve original observation and settings-change anchors, then the most
-  // recent regular samples. The active import/input anchor is also explicit.
+  // Preserve original observation and settings-change anchors first.
+  // The active import/input anchor is also explicit.
   // If anchors alone exceed capacity, retain the first and newest anchors.
   const anchors = new Set([0, trace.length - 1]);
   for (let index = 1; index < trace.length; index++) {
@@ -17,6 +20,23 @@ function boundedTrace(trace, anchorTime = null) {
     const ordered = [...anchors].sort((a, b) => a - b);
     return [trace[0], ...ordered.slice(-(MAX_TRACE_SAMPLES - 1)).map(index => trace[index])];
   }
+
+  // Keep actual samples for the first-20-ms graph. Limit dense imported traces
+  // to one extra sample per startup interval to leave room for recent history.
+  const startupSamples = new Map();
+  const startupTolerance = timeTolerance(STARTUP_WINDOW_S);
+  for (let index = 1; index < trace.length; index++) {
+    const time = trace[index].timeS;
+    if (time > STARTUP_WINDOW_S + startupTolerance) break;
+    if (anchors.has(index)) continue;
+    const interval = Math.max(1, Math.ceil((time - startupTolerance) / STARTUP_SAMPLE_INTERVAL_S));
+    startupSamples.set(interval, index);
+  }
+  for (const index of startupSamples.values()) {
+    if (anchors.size === MAX_TRACE_SAMPLES) break;
+    anchors.add(index);
+  }
+
   for (let index = trace.length - 2; index > 0 && anchors.size < MAX_TRACE_SAMPLES; index--) anchors.add(index);
   return [...anchors].sort((a, b) => a - b).map(index => trace[index]);
 }
@@ -36,14 +56,14 @@ export function appendTrace(trace, state) {
 // Grid indices are independent of animation-frame partition:
 // 1..40: 0.5 ms; 41..90: 2 ms; 91 onward: 20 ms.
 function gridAge(index) {
-  if (index <= 40) return index * .0005;
-  if (index <= 90) return .02 + (index - 40) * .002;
+  if (index <= STARTUP_SAMPLE_COUNT) return index * STARTUP_SAMPLE_INTERVAL_S;
+  if (index <= 90) return STARTUP_WINDOW_S + (index - STARTUP_SAMPLE_COUNT) * .002;
   return .12 + (index - 90) * .02;
 }
 
 function gridIndex(age) {
-  if (age <= .02) return age / .0005;
-  if (age <= .12) return 40 + (age - .02) / .002;
+  if (age <= STARTUP_WINDOW_S) return age / STARTUP_SAMPLE_INTERVAL_S;
+  if (age <= .12) return STARTUP_SAMPLE_COUNT + (age - STARTUP_WINDOW_S) / .002;
   return 90 + (age - .12) / .02;
 }
 
