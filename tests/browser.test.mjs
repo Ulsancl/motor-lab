@@ -11,11 +11,15 @@ import { sampleCommutation } from '../src/geometry.js';
 const root = path.resolve(import.meta.dirname, '..');
 const output = artifactDirectory(root, path.join(root, 'output/browser-integration'));
 await fs.mkdir(output, { recursive: true });
-const server = await createServer({ root, server: { host: '127.0.0.1', port: 5210, strictPort: true } }); await server.listen();
+const server = await createServer({ root, server: { host: '127.0.0.1', port: 5210, strictPort: true, hmr: false, watch: null } }); await server.listen();
 const hardware = process.env.MOTOR_BROWSER_HARDWARE === '1';
 const browser = await chromium.launch({ headless: true, ...(hardware ? { args: ['--enable-gpu', '--use-angle=d3d11', '--ignore-gpu-blocklist'] } : {}) });
 const context = await browser.newContext({ viewport: { width: 1600, height: 1100 }, acceptDownloads: true });
 const page = await context.newPage(), checks = [], errors = [], externalRequests = [];
+// Exercise a fresh dev bundle on each navigation while retaining project storage.
+const devtools = await context.newCDPSession(page);
+await devtools.send('Network.enable');
+await devtools.send('Network.setCacheDisabled', { cacheDisabled: true });
 page.setDefaultTimeout(20000);
 function watch(p) { p.on('pageerror', e => errors.push(e.message)); p.on('console', m => { if (m.type() === 'error') errors.push(m.text()); }); p.on('request', r => { if (/^https?:/.test(r.url()) && new URL(r.url()).hostname !== '127.0.0.1') externalRequests.push(r.url()); }); }
 watch(page);
@@ -25,12 +29,17 @@ const guide = () => page.evaluate(() => window.motorLab.guide());
 const advance = seconds => page.evaluate(dt => window.motorLab.step(dt), seconds);
 const load = value => page.evaluate(raw => window.motorLab.loadProject(raw), serializeProject(value));
 const choose = id => page.locator(`[data-lesson="${id}"]`).click();
+async function ready() {
+  await page.waitForFunction(() => window.motorLab?.sceneDebug()?.ready, undefined, { polling: 100, timeout: 60000 });
+  const debug = await page.evaluate(() => window.motorLab.sceneDebug());
+  assert.equal(debug.assetStatus, 'loaded', debug.assetError);
+}
 const check = async (name, action) => { await action(); checks.push(name); console.log(`PASS ${name}`); };
 const near = (a, b, tolerance = 1e-9) => assert.ok(Math.abs(a - b) <= tolerance, `${a} != ${b}`);
 let gpu, failure;
 try {
   await page.goto('http://127.0.0.1:5210/', { waitUntil: 'commit', timeout: 60000 });
-  await page.waitForFunction(() => window.motorLab?.sceneDebug()?.ready, undefined, { timeout: 60000 });
+  await ready();
   await check('dev server does not serve generated diagnostics as static files or source imports', async () => {
     const diagnostic = path.join(output, 'dev-access-fixture.txt');
     await fs.writeFile(diagnostic, 'synthetic diagnostic');
@@ -44,6 +53,7 @@ try {
   await check('32-part cutaway starts paused with offline assets and a real WebGL scene', async () => {
     const initial = await current(), debug = await page.evaluate(() => window.motorLab.sceneDebug());
     assert.equal(initial.running, false); assert.equal(initial.state.timeS, 0); assert.equal(debug.componentCount, 32);
+    assert.equal(debug.assetStatus, 'loaded', debug.assetError);
     assert.ok(debug.triangles > 100 && debug.drawCalls > 1); near(debug.drawnRotorAngleRad, initial.state.angleRad);
     gpu = await page.evaluate(() => { const gl = document.querySelector('#scene canvas').getContext('webgl2'), ext = gl.getExtension('WEBGL_debug_renderer_info'); return { webgl2: !!gl, renderer: ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER) }; });
     if (hardware) assert.match(gpu.renderer, /RTX 5080.*D3D11|D3D11.*RTX 5080/);
@@ -106,11 +116,59 @@ try {
     assert.equal(await curve.getAttribute('d'), startup);
 
     await page.reload({ waitUntil: 'commit', timeout: 60000 });
-    await page.waitForFunction(() => window.motorLab?.sceneDebug()?.ready, undefined, { timeout: 60000 });
+    await ready();
     await page.locator('#plot-window').selectOption('start');
     assert.equal((await current()).state.timeS, 30);
     assert.equal(await curve.getAttribute('d'), startup);
     await page.locator('#plot-window').selectOption('all');
+  });
+
+  await check('timeline replays exact rotor, bearing, contact, graph and HUD state across a voltage change', async () => {
+    const initial = createExperiment({ voltageV: 12 });
+    await load(createProject({ state: initial }));
+    await page.locator('#step-duration').selectOption('0.1');
+    await page.locator('#step').click();
+    await page.locator('#zero-voltage').click();
+    await page.locator('#step').click();
+    const live = await project();
+    const first = step(initial, .1);
+    const brake = reconfigureExperiment(first.state, { voltageV: 0 });
+    const second = step(brake, .05);
+    const input = page.locator('#timeline-seconds');
+
+    for (const [requested, result, phase] of [[.05, step(initial, .05), 0], [.15, second, first.interval.angleDeltaRad]]) {
+      await input.fill(String(requested)); await input.press('Enter');
+      const { observed } = await current();
+      near(observed.timeS, requested, 1e-12);
+      near(observed.currentA, result.state.currentA);
+      near(observed.omegaRadS, result.state.omegaRadS);
+      assert.equal(observed.settings.voltageV, result.state.settings.voltageV);
+      const debug = await page.evaluate(() => window.motorLab.sceneDebug());
+      assert.equal(debug.observationTimeS, observed.timeS);
+      near(debug.rotationIntegralRad, phase + result.interval.angleDeltaRad);
+      near(debug.drawnRotorAngleRad, result.state.angleRad);
+      assert.deepEqual(debug.commutation, sampleCommutation(debug.drawnRotorAngleRad));
+      for (const bearing of debug.bearings) near(bearing.innerAngle, debug.rotationIntegralRad);
+      const readout = await page.locator('#current').innerText();
+      near(Number(readout.replace(/[^0-9.\-]/g, '')), observed.currentA, .00051);
+      for (const time of await page.locator('.plot-cursor').evaluateAll(nodes => nodes.map(node => Number(node.dataset.time)))) near(time, requested, 1e-12);
+      assert.equal(await page.locator('.plot-cursor').count(), 3);
+      assert.deepEqual(await project(), live);
+    }
+    assert.match(await page.locator('#timeline-mode').innerText(), /과거/);
+    await page.locator('#timeline-change').click();
+    assert.equal((await current()).observed.timeS, .1);
+    assert.equal((await current()).observed.settings.voltageV, 0);
+    await page.locator('#timeline-position').press('Home');
+    assert.equal((await current()).observed.timeS, 0);
+    await page.locator('#timeline-live').click();
+    assert.deepEqual((await current()).observed, live.state);
+    await page.locator('#restart-run').click();
+    assert.equal((await current()).state.timeS, 0);
+    assert.equal((await current()).state.settings.voltageV, 0);
+    await page.locator('#undo-new').click();
+    assert.deepEqual(await project(), live);
+    assert.equal(await page.locator('#timeline-position').isEnabled(), true);
   });
   await check('manual conditions interrupt active guidance and undo restores the entire previous observation', async () => {
     await choose('startup'); await advance(.1); await page.locator('#voltage').fill('8'); await page.locator('#apply-settings').click(); assert.equal((await guide()).status, 'interrupted');
@@ -168,7 +226,7 @@ try {
     await page.locator('#new-project').click(); await page.locator('#project-file').setInputFiles(filename);
     await page.waitForFunction(expected => JSON.stringify(window.motorLab.getState().state) === JSON.stringify(expected), saved.state);
     assert.deepEqual((await project()).state, saved.state); assert.deepEqual((await project()).trace, saved.trace); assert.deepEqual((await project()).comparison, saved.comparison); assert.equal(await guide(), null);
-    await page.reload(); await page.waitForFunction(() => window.motorLab?.sceneDebug()?.ready); assert.deepEqual((await project()).state, saved.state); assert.deepEqual((await project()).trace, saved.trace);
+    await page.reload({ waitUntil: 'commit', timeout: 60000 }); await ready(); assert.deepEqual((await project()).state, saved.state); assert.deepEqual((await project()).trace, saved.trace);
     const before = await project(); for (const raw of ['{bad JSON', JSON.stringify({ ...before, schemaVersion: 99 })]) { const message = await page.evaluate(text => { try { window.motorLab.loadProject(text); return ''; } catch (e) { return e.message; } }, raw); assert.ok(message.includes('원본')); assert.deepEqual((await project()).state, before.state); }
   });
   await check('without WebGL, open and undo preserve the file camera but a new experiment clears it', async () => {
@@ -269,7 +327,8 @@ try {
   assert.deepEqual(errors, []); assert.deepEqual(externalRequests, []);
 } catch (error) {
   failure = error; await page.screenshot({ path: path.join(output, 'failure.png'), fullPage: true }).catch(() => {});
-  await fs.writeFile(path.join(output, 'failure.json'), JSON.stringify({ message: error.message, stack: error.stack, checks, errors, externalRequests, diagnostic: await current().catch(() => null) }, null, 2));
+  const rendering = await page.evaluate(() => ({ scene: window.motorLab?.sceneDebug(), error: document.querySelector('#scene-error')?.textContent })).catch(() => null);
+  await fs.writeFile(path.join(output, 'failure.json'), JSON.stringify({ message: error.message, stack: error.stack, checks, errors, externalRequests, rendering, diagnostic: await current().catch(() => null) }, null, 2));
   console.error(error.stack);
 } finally {
   await fs.writeFile(path.join(output, 'report.json'), JSON.stringify({ status: failure ? 'FAILED' : 'PASSED', checks, gpu, errors, externalRequests }, null, 2));

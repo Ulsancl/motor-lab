@@ -157,6 +157,14 @@ try {
   await launch();
   await check('isolated Motor Lab identity, offline bundle, sandbox and native bridge', async () => {
     assert.equal(page.url(), 'app://motor/');
+    await page.waitForFunction(() => window.motorLab?.sceneDebug()?.ready);
+    const asset = await page.evaluate(async () => {
+      const response = await fetch(new URL('models/motor-bench.glb', document.baseURI));
+      return { ...window.motorLab.sceneDebug(), mime: response.headers.get('content-type'), ok: response.ok };
+    });
+    assert.equal(asset.assetStatus, 'loaded', asset.assetError);
+    assert.equal(asset.mime, 'model/gltf-binary');
+    assert.equal(asset.ok, true);
     const identity = await app.evaluate(({ app, BrowserWindow }) => {
       const p = BrowserWindow.getAllWindows()[0].webContents.getLastWebPreferences();
       return { name: app.name, version: app.getVersion(), userData: app.getPath('userData'), sandbox: p.sandbox,

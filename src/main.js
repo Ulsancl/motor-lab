@@ -3,6 +3,7 @@ import { MAX_PROJECT_BYTES } from './project-input.js';
 import './style.css';
 import './experiment-controls.css';
 import './detail.css';
+import './workbench.css';
 import { motorDetail } from './detail-model.js';
 import { renderMotorDetails } from './detail-panel.js';
 import { createExperiment, reconfigureExperiment, instantSnapshot, MOTOR_CONSTANTS_SI, MAX_SIMULATION_TIME_S, MAX_STEP_SECONDS } from './model.js';
@@ -10,10 +11,12 @@ import { createProject, parseProject, serializeProject, normalizeView, normalize
 import { advanceObservation, appendTrace } from './trace.js';
 import { COMPONENTS, sampleCommutation } from './geometry.js';
 import { MotorScene } from './scene.js';
+import { ExperimentReplay, isNearEquilibrium } from './replay.js';
 
 const $ = selector => document.querySelector(selector), $$ = selector => [...document.querySelectorAll(selector)];
 const STORAGE_KEY = 'motor-lab-project-v1', desktop = window.motorDesktop, TAU = Math.PI * 2;
 let state = createExperiment(), snapshot = instantSnapshot(state), trace = [snapshotTrace(state)], comparison = null;
+let replay, preview = null;
 let view = normalizeView(DEFAULT_VIEW), playbackRate = .1, scene, initialCamera = null;
 let externalClock = false;
 let running = false, busy = false, restoring = false, focused = false, guide = null, previous = null;
@@ -72,16 +75,36 @@ try {
     catch (error) { protectOriginal(raw, error.futureVersion); }
   }
 } catch { storageBlocked = true; text('#save-status', '자동 저장을 사용할 수 없습니다 · 파일로 보관하세요'); }
+replay = new ExperimentReplay(state);
 
 function setBusy(value) { busy = value; $('#save-project').disabled = value; $('#open-project').disabled = value; if (desktop?.setBusy) Promise.resolve(desktop.setBusy(value)).catch(() => {}); }
 function syncPlayback() {
   text('#play', running ? 'Ⅱ 일시정지' : '▶ 재생'); $('#play').setAttribute('aria-label', running ? '일시정지' : '재생');
   text('#guide-play', running ? 'Ⅱ 관찰 일시정지' : '▶ 관찰 시작');
-  text('#running-indicator', running ? `관찰 재생 중 · ${number(playbackRate, playbackRate < .01 ? 3 : 2)}×` : '관찰 일시정지');
+  text('#running-indicator', running ? `${preview ? '기록 재생 중' : '관찰 재생 중'} · ${number(playbackRate, playbackRate < .01 ? 3 : 2)}×` : '관찰 일시정지');
 }
-function stop() { externalClock = false; const wasRunning = running; running = false; syncPlayback(); if (wasRunning) refresh(false); scheduleSave(); }
-function begin() { if (busy) return; if (guide?.status === 'active' && guide.stage === 1) { toast('안내의 다음 조건을 선택하거나 자유 탐구로 전환하세요.'); return; } if (state.timeS >= MAX_SIMULATION_TIME_S) { toast('시간 범위에 도달했습니다. 새 실험으로 시작하세요.'); return; } externalClock = false; running = true; lastFrame = performance.now(); syncPlayback(); }
+function stop() { externalClock = false; const wasRunning = running; running = false; syncPlayback(); if (wasRunning) refresh(true); scheduleSave(); }
+function begin() { if (busy) return; if (!preview && guide?.status === 'active' && guide.stage === 1) { toast('안내의 다음 조건을 선택하거나 자유 탐구로 전환하세요.'); return; } if (!preview && state.timeS >= MAX_SIMULATION_TIME_S) { toast('시간 범위에 도달했습니다. 새 실험으로 시작하세요.'); return; } externalClock = false; running = true; lastFrame = performance.now(); syncPlayback(); }
 function toggle() { if (running) stop(); else begin(); }
+function observeTime(seconds) {
+  const point = replay.at(seconds);
+  preview = point === replay.head ? null : { ...point, snapshot: instantSnapshot(point.state) };
+  if (preview) {
+    const window = $('#plot-window');
+    const latest = Math.max(state.timeS, comparison?.state.timeS ?? 0);
+    const outside = window.value === 'start' && point.state.timeS > .02
+      || window.value === 'recent' && point.state.timeS < latest - 1;
+    if (outside) window.value = 'all';
+  }
+}
+function seek(seconds) {
+  if (busy || !Number.isFinite(seconds)) return;
+  stop(); observeTime(seconds); refresh(true);
+}
+function restartReplay(restored = null) {
+  replay = restored ?? new ExperimentReplay(state);
+  preview = null;
+}
 function syncControls(settings = false) {
   if (settings) { $('#voltage').value = state.settings.voltageV; $('#load').value = state.settings.loadCoefficient * 100000; }
   text('#applied-settings', `적용 중: ${settingNumber(state.settings.voltageV)} V · 부하 ${settingNumber(state.settings.loadCoefficient * 100000)}%`);
@@ -107,12 +130,12 @@ function motorSettings(resistanceOhm, inertiaKgM2) {
   if (inertiaKgM2 !== MOTOR_CONSTANTS_SI.inertiaKgM2) settings.inertiaKgM2 = inertiaKgM2;
   return settings;
 }
-function remember() { previous = { project: capture(), guide: structuredClone(guide), inputChangedAt }; $('#undo-new').hidden = false; }
-function readProject(saved, restoredGuide = null) {
+function remember() { previous = { project: capture(), guide: structuredClone(guide), inputChangedAt, replay }; $('#undo-new').hidden = false; }
+function readProject(saved, restoredGuide = null, restoredReplay = null) {
   restoring = true;
   try {
     scene?.endInspection?.(); stop(); ({ state, trace, comparison } = saved); ({ view, playbackRate, camera: initialCamera } = saved.observation); inputChangedAt = state.timeS;
-    snapshot = instantSnapshot(state); scene?.resetRotation(state.angleRad); guide = restoredGuide; syncControls(true); syncMotorControls(); refresh(true);
+    snapshot = instantSnapshot(state); restartReplay(restoredReplay); guide = restoredGuide; syncControls(true); syncMotorControls(); refresh(true);
     if (initialCamera) scene?.setCameraState(initialCamera); else scene?.resetCamera();
   } finally { restoring = false; }
   saveLocal();
@@ -123,7 +146,12 @@ function resetRun(settings, locked) {
   trace = [snapshotTrace(state)];
   guide = null;
   inputChangedAt = 0;
-  scene?.resetRotation(state.angleRad);
+  restartReplay();
+}
+function restartCurrentRun() {
+  if (busy) return;
+  if (guide) { startLesson(guide.id); return; }
+  remember(); stop(); resetRun(state.settings, state.locked); syncControls(true); syncMotorControls(); refresh(true); saveLocal();
 }
 function newExperiment(locked = false) {
   if (busy) return; remember(); scene?.endInspection?.(); stop(); initialCamera = null;
@@ -140,18 +168,24 @@ function restartWithMotorSettings(resistanceOhm, inertiaKgM2) {
   toast('설정한 저항과 관성으로 새 실험을 시작했습니다.');
 }
 function changeSettings(settings, { guided = false } = {}) {
-  if (busy) return; const before = state;
+  if (busy) return;
+  if (preview) { stop(); preview = null; }
+  const before = state;
   state = reconfigureExperiment(state, settings); snapshot = instantSnapshot(state); trace = appendTrace(trace, state);
   if (before.settings.voltageV !== state.settings.voltageV || before.settings.loadCoefficient !== state.settings.loadCoefficient) {
     inputChangedAt = state.timeS;
+    replay.changeCondition(state);
     if (!guided && guide?.status === 'active') { guide.status = 'interrupted'; guide.notice = '조건을 직접 바꿨습니다. 현재 운동은 이어집니다. 안내 비교는 다시 시작하세요.'; }
   }
   syncControls(true); refresh(true); scheduleSave();
 }
 function pinComparison(label) {
-  const conditions = `${number(state.settings.voltageV, 1)} V · 부하 ${number(state.settings.loadCoefficient * 100000, 0)}% · ${number(state.timeS, 3)} s`;
-  const motor = `R ${settingNumber(snapshot.resistanceOhm)} Ω · J ${settingNumber(snapshot.inertiaKgM2 * 1000)} g·m²`;
-  comparison = { label: label || `${conditions} · ${motor}`, state: structuredClone(state), trace: structuredClone(trace) };
+  const observed = (preview ?? replay.head).state;
+  const reading = preview?.snapshot ?? snapshot;
+  const conditions = `${number(observed.settings.voltageV, 1)} V · 부하 ${number(observed.settings.loadCoefficient * 100000, 0)}% · ${number(observed.timeS, 3)} s`;
+  const motor = `R ${settingNumber(reading.resistanceOhm)} Ω · J ${settingNumber(reading.inertiaKgM2 * 1000)} g·m²`;
+  const observedTrace = preview ? appendTrace(trace.filter(sample => sample.timeS <= observed.timeS), observed) : structuredClone(trace);
+  comparison = { label: label || `${conditions} · ${motor}`, state: structuredClone(observed), trace: observedTrace };
   refresh(true); scheduleSave();
 }
 
@@ -163,7 +197,7 @@ const lessonInfo = {
 function startLesson(id) {
   if (busy || !lessonInfo[id]) return; remember(); scene?.endInspection?.(); stop(); const lesson = lessonInfo[id];
   state = createExperiment({ voltageV: lesson.voltageV, loadCoefficient: lesson.loadCoefficient }, { locked: lesson.locked }); snapshot = instantSnapshot(state); trace = [snapshotTrace(state)]; comparison = null;
-  scene?.resetRotation(state.angleRad); inputChangedAt = 0; guide = { id, stage: 0, status: 'active', changedAt: 0, notice: '' }; playbackRate = lesson.rate;
+  restartReplay(); inputChangedAt = 0; guide = { id, stage: 0, status: 'active', changedAt: 0, notice: '' }; playbackRate = lesson.rate;
   $('#plot-window').value = id === 'locked' ? 'start' : 'all'; syncControls(true); syncMotorControls(); refresh(true); scheduleSave();
   if (id === 'locked') { initialCamera = null; scene?.resetCamera('commutator'); }
 }
@@ -186,8 +220,9 @@ function observeGuide() {
 function guideNext() {
   if (!guide || guide.status !== 'active' || guide.stage !== 1) return;
   stop();
+  preview = null;
   if (guide.id === 'startup') {
-    scene?.endInspection?.(); pinComparison('6 V · 무부하 · 3초'); guide.baseline = structuredClone(comparison); state = createExperiment({ voltageV: 12, loadCoefficient: 0 }); snapshot = instantSnapshot(state); trace = [snapshotTrace(state)]; inputChangedAt = 0; scene?.resetRotation(state.angleRad);
+    scene?.endInspection?.(); pinComparison('6 V · 무부하 · 3초'); guide.baseline = structuredClone(comparison); state = createExperiment({ voltageV: 12, loadCoefficient: 0 }); snapshot = instantSnapshot(state); trace = [snapshotTrace(state)]; inputChangedAt = 0; restartReplay();
   } else if (guide.id === 'load') { pinComparison('12 V · 부하 0% · 적용 직전'); guide.baseline = structuredClone(comparison); changeSettings({ loadCoefficient: .0005 }, { guided: true }); }
   guide.stage = 2; guide.changedAt = state.timeS; syncControls(true); refresh(true); saveLocal();
 }
@@ -219,10 +254,15 @@ function advance(seconds) {
   let duration = guide?.status === 'active' && guide.stage === 1 ? 0 : seconds;
   if (boundary !== null) duration = Math.min(duration, Math.max(0, boundary - state.timeS));
   duration = Math.min(duration, MAX_SIMULATION_TIME_S - state.timeS);
-  const result = advanceObservation(state, trace, duration, inputChangedAt); state = result.state; trace = result.trace; snapshot = instantSnapshot(state); scene?.advanceRotation(result.interval.angleDeltaRad);
+  const result = advanceObservation(state, trace, duration, inputChangedAt); state = result.state; trace = result.trace; snapshot = instantSnapshot(state); replay.record(state, result.interval.angleDeltaRad);
   observeGuide(); if (state.timeS >= MAX_SIMULATION_TIME_S) stop(); return result;
 }
-function displayContacts() {
+function advancePlayback(seconds) {
+  if (!preview) return advance(seconds);
+  observeTime(preview.state.timeS + seconds);
+  if (!preview) stop();
+}
+function displayContacts(state) {
   const data = sampleCommutation(state.angleRad), short = id => `S${id.split('-').at(-1)}`;
   text('#contacts-positive', `＋ 브러시 접촉: ${data.positive.map(item => short(item.segmentId)).join(' + ') || '절연 간극'}`);
   text('#contacts-negative', `− 브러시 접촉: ${data.negative.map(item => short(item.segmentId)).join(' + ') || '절연 간극'}`);
@@ -235,7 +275,51 @@ function displayContacts() {
   }).join('');
   $('#commutation').innerHTML = `<circle cx="110" cy="82" r="19" fill="#405562"/><circle cx="110" cy="82" r="7" fill="#8195a0"/>${arcs}<rect x="166" y="75" width="22" height="14" rx="2" fill="#e6ae73"/><rect x="32" y="75" width="22" height="14" rx="2" fill="#7dd0dd"/><text x="197" y="87" fill="#efc791" font-size="16">+</text><text x="19" y="87" fill="#97dce5" font-size="16">−</text><text x="110" y="160" text-anchor="middle" fill="#8da4b1" font-size="9">A: S0—S1 · B: S1—S2 · C: S2—S0</text>`;
 }
-function plot(selector, key, multiplier, color) {
+function setTimelineEvent(id, point, label) {
+  const button = $(id);
+  button.hidden = !point;
+  if (!point) return;
+  button.dataset.time = String(point.timeS);
+  if (button.textContent !== label) button.textContent = label;
+}
+
+function renderTimeline(point, steady) {
+  const observed = point.state, start = replay.start.state;
+  const earliest = start.timeS, latest = replay.head.state.timeS;
+  const range = $('#timeline-position'), seconds = $('#timeline-seconds');
+  range.min = seconds.min = earliest;
+  range.max = seconds.max = latest;
+  range.value = observed.timeS;
+  range.setAttribute('aria-valuetext', `${number(observed.timeS, 4)}초`);
+  if (document.activeElement !== seconds) seconds.value = Number(observed.timeS.toFixed(9));
+  range.disabled = seconds.disabled = $('#timeline-first').disabled = latest === earliest;
+  $('#timeline-live').disabled = !preview;
+  $('#timeline-mode').dataset.historical = String(!!preview);
+  text('#timeline-mode', preview ? '과거 기록 관찰 중' : '최신 시점');
+  text('#timeline-start', `${number(earliest, 3)} s`);
+  text('#timeline-end', `${number(latest, 3)} s`);
+  const delta = (value, digits) => `${value > .5 * 10 ** -digits ? '+' : ''}${number(value, digits)}`;
+  const condition = observed.settings;
+  const currentDelta = delta(observed.currentA - start.currentA, 3);
+  const rpmDelta = delta((observed.omegaRadS - start.omegaRadS) * 60 / TAU, 0);
+  const phase = isNearEquilibrium(observed, steady) ? '평형 범위' : '과도 응답';
+  text('#timeline-condition', `${settingNumber(condition.voltageV)} V · 부하 ${settingNumber(condition.loadCoefficient * 100000)}% · ${phase} · 기록 시작 대비 ${currentDelta} A / ${rpmDelta} rpm`);
+
+  const lastChange = replay.checkpoints.findLast(candidate => candidate.conditionChange && candidate.state.timeS > earliest)?.state;
+  setTimelineEvent('#timeline-change', lastChange, lastChange && `최근 조건 변경 · ${number(lastChange.timeS, 4)} s`);
+  const nextChange = replay.checkpoints.find(candidate => candidate.conditionChange && candidate.state.timeS > observed.timeS);
+  const nextChangeTime = nextChange?.state.timeS ?? Infinity;
+  let peak, settled;
+  for (const p of trace) {
+    if (p.timeS < earliest) continue;
+    if (Math.abs(p.currentA) > Math.abs(peak?.currentA ?? 0)) peak = p;
+    if (!settled && p.timeS > point.conditionTimeS && p.timeS < nextChangeTime && isNearEquilibrium(p, steady)) settled = p;
+  }
+  setTimelineEvent('#timeline-peak', peak, peak && `전류 크기 피크 · ${number(peak.currentA, 3)} A · ${number(peak.timeS, 4)} s`);
+  setTimelineEvent('#timeline-steady', settled, settled && `평형 범위 첫 표본 · ${number(settled.timeS, 4)} s`);
+}
+
+function plot(selector, key, multiplier, color, cursor) {
   const baseline = comparison?.trace ?? [], all = [...trace, ...baseline];
   let lowX = Math.min(...all.map(point => point.timeS)), highX = Math.max(...all.map(point => point.timeS));
   if ($('#plot-window').value === 'recent') lowX = Math.max(lowX, highX - 1);
@@ -243,16 +327,28 @@ function plot(selector, key, multiplier, color) {
   if (highX - lowX < 1e-9) highX = lowX + .01;
   const visible = values => values.filter(point => point.timeS >= lowX - 1e-12 && point.timeS <= highX + 1e-12);
   const current = visible(trace), compared = visible(baseline), values = [...current, ...compared].map(point => point[key] * multiplier);
+  const cursorVisible = cursor.timeS >= lowX && cursor.timeS <= highX;
+  if (cursorVisible) values.push(cursor[key] * multiplier);
   let lowY = Math.min(0, ...values), highY = Math.max(0, ...values); if (highY - lowY < .001) highY = lowY + 1;
   const margin = (highY - lowY) * .1; if (lowY < 0) lowY -= margin; highY += margin;
   const x = value => 46 + (value - lowX) / (highX - lowX) * 340, y = value => 126 - (value - lowY) / (highY - lowY) * 112;
   const line = values => values.map((p, index) => `${index ? 'L' : 'M'}${x(p.timeS).toFixed(2)},${y(p[key] * multiplier).toFixed(2)}`).join(' ');
   const axisNumber = value => Math.abs(value) >= 100 ? number(value, 0) : Math.abs(value) >= 1 ? number(value, 1) : number(value, 3);
   const grids = [lowY, (lowY + highY) / 2, highY].map(value => `<line x1="46" y1="${y(value)}" x2="386" y2="${y(value)}" stroke="#2b404c"/><text x="40" y="${y(value) + 3}" text-anchor="end" fill="#8da5b3" font-size="10">${axisNumber(value)}</text>`).join('');
-  $(selector).innerHTML = `${grids}<path d="${line(compared)}" fill="none" stroke="#c8d4dc" stroke-width="1.8" stroke-dasharray="5 4"/><path d="${line(current)}" fill="none" stroke="${color}" stroke-width="2.3"/>${current.length ? `<circle cx="${x(current.at(-1).timeS)}" cy="${y(current.at(-1)[key] * multiplier)}" r="2.5" fill="${color}"/>` : '<text x="218" y="76" text-anchor="middle" fill="#9eb3bf" font-size="11">이 구간의 기록이 없습니다</text>'}<text x="46" y="146" fill="#8da5b3" font-size="10">${axisNumber(lowX)} s</text><text x="386" y="146" text-anchor="end" fill="#8da5b3" font-size="10">${axisNumber(highX)} s</text>`;
+  const cursorX = x(cursor.timeS);
+  const marker = cursorVisible ? `<g class="plot-cursor" data-time="${cursor.timeS}"><line x1="${cursorX}" x2="${cursorX}" y1="14" y2="126" stroke="#d9eeeb" stroke-dasharray="3 3"/><circle cx="${cursorX}" cy="${y(cursor[key] * multiplier)}" r="3.5" fill="${color}" stroke="#edf5f2" stroke-width="1"/></g>` : '';
+  $(selector).innerHTML = `${grids}<path d="${line(compared)}" fill="none" stroke="#c8d4dc" stroke-width="1.8" stroke-dasharray="5 4"/><path d="${line(current)}" fill="none" stroke="${color}" stroke-width="2.3"/>${current.length ? '' : '<text x="218" y="76" text-anchor="middle" fill="#9eb3bf" font-size="11">이 구간의 기록이 없습니다</text>'}${marker}<text x="46" y="146" fill="#8da5b3" font-size="10">${axisNumber(lowX)} s</text><text x="386" y="146" text-anchor="end" fill="#8da5b3" font-size="10">${axisNumber(highX)} s</text>`;
+}
+function renderObservation() {
+  const point = preview ?? replay.head;
+  scene?.resetRotation(point.angleRad);
+  scene?.update(preview?.snapshot ?? snapshot, view);
 }
 function refresh(renderScene = true) {
-  if (renderScene && scene) scene.update(snapshot, view);
+  if (renderScene) renderObservation();
+  const point = preview ?? replay.head;
+  const state = point.state, snapshot = preview?.snapshot ?? instantSnapshot(state);
+  const detail = motorDetail(state, snapshot);
   quantity('#rpm', snapshot.rpm, 'rpm', 0); quantity('#current', state.currentA, 'A', 3); quantity('#back-emf', snapshot.backEmfV, 'V', 2); quantity('#torque', snapshot.torqueNm * 1000, 'mN·m', 2);
   text('#time', number(state.timeS, 3)); text('#direction-label', state.locked ? '축 고정 · 회전 0' : Math.abs(state.omegaRadS) < 1e-5 ? '회전 정지' : `${state.omegaRadS > 0 ? '+X' : '−X'}축 방향 · ${number(snapshot.rpm, 0)} rpm`);
   text('#observation-note', view.mode === 'exploded' ? '분해 표시는 관찰용입니다. 접촉·회전 계산은 조립 치수 기준입니다.' : '빠른 회전은 화면에서 거꾸로 보일 수 있습니다. 접점은 0.001×로 관찰하세요.');
@@ -261,11 +357,14 @@ function refresh(renderScene = true) {
   const residual = state.energyJ.supply - snapshot.storedEnergyJ.total - state.energyJ.copper - state.energyJ.friction - state.energyJ.load;
   text('#energy-balance', `저장 에너지: 자기 ${number(snapshot.storedEnergyJ.magnetic, 5)} J + 회전 ${number(snapshot.storedEnergyJ.kinetic, 5)} J · 에너지 수지 잔차 ${residual.toExponential(2)} J`);
   text('#load-torque', `현재 시험 부하 토크 ${number(snapshot.loadTorqueNm * 1000, 2)} mN·m${state.locked ? ` · 축 고정 반력 ${number(snapshot.constraintTorqueNm * 1000, 2)} mN·m` : ''}`);
-  displayContacts(); plot('#plot-current', 'currentA', 1, '#e5ad6f'); plot('#plot-rpm', 'omegaRadS', 60 / TAU, '#7ad0d9'); plot('#plot-emf', 'backEmfV', 1, '#b6a0e6');
+  displayContacts(state);
+  const cursor = { timeS: state.timeS, currentA: state.currentA, omegaRadS: state.omegaRadS, backEmfV: snapshot.backEmfV };
+  plot('#plot-current', 'currentA', 1, '#e5ad6f', cursor); plot('#plot-rpm', 'omegaRadS', 60 / TAU, '#7ad0d9', cursor); plot('#plot-emf', 'backEmfV', 1, '#b6a0e6', cursor);
+  renderTimeline(point, detail.steady);
   text('#trace-info', `현재 기록 ${trace.length}개 · ${number(trace[0].timeS, 3)}—${number(trace.at(-1).timeS, 3)} s`);
   $('#clear-comparison').hidden = !comparison; $('#comparison-summary').hidden = !comparison;
   if (comparison) { const old = instantSnapshot(comparison.state); text('#comparison-summary', `흰 점선 · ${comparison.label}\n기준 ${number(old.rpm, 0)} rpm / ${number(old.currentA, 3)} A / ${number(old.backEmfV, 2)} V → 현재 ${number(snapshot.rpm, 0)} rpm / ${number(snapshot.currentA, 3)} A / ${number(snapshot.backEmfV, 2)} V`); }
-  renderMotorDetails(state, snapshot, view, motorDetail(state, snapshot));
+  renderMotorDetails(state, snapshot, view, detail);
   const inspection = scene?.getInspection?.() ?? null;
   $('#inspection-banner').hidden = !inspection;
   if (inspection) text('#inspection-name', `${COMPONENTS.find(part => part.id === inspection.id)?.name ?? '베어링'} 단독 관찰 · 회전과 계산은 이어집니다`);
@@ -306,12 +405,26 @@ $('#motor-settings-form').addEventListener('submit', event => {
 });
 $('#zero-voltage').addEventListener('click', () => changeSettings({ voltageV: 0 }));
 $('#new-locked').addEventListener('click', () => newExperiment(true)); $('#new-project').addEventListener('click', () => newExperiment());
-$('#undo-new').addEventListener('click', () => { if (!previous || busy) return; const saved = previous; previous = null; readProject(saved.project, saved.guide); inputChangedAt = saved.inputChangedAt; $('#undo-new').hidden = true; toast('직전 실험과 안내를 복원했습니다.'); });
+$('#undo-new').addEventListener('click', () => { if (!previous || busy) return; const saved = previous; previous = null; readProject(saved.project, saved.guide, saved.replay); inputChangedAt = saved.inputChangedAt; $('#undo-new').hidden = true; toast('직전 실험과 안내를 복원했습니다.'); });
 $$('[data-lesson]').forEach(button => button.addEventListener('click', () => startLesson(button.dataset.lesson)));
 $('#guide-next').addEventListener('click', guideNext); $('#guide-restart').addEventListener('click', () => { if (guide) startLesson(guide.id); }); $('#guide-exit').addEventListener('click', () => { guide = null; syncControls(); refresh(false); });
 $('#guide-play').addEventListener('click', () => { toggle(); if (running) returnToScene(); });
-$('#play').addEventListener('click', toggle); $('#step').addEventListener('click', () => { if (busy) return; stop(); advance(Number($('#step-duration').value)); refresh(true); saveLocal(); });
+$('#play').addEventListener('click', toggle); $('#step').addEventListener('click', () => { if (busy) return; stop(); advancePlayback(Number($('#step-duration').value)); refresh(true); saveLocal(); });
 $('#playback-rate').addEventListener('change', event => { playbackRate = normalizePlaybackRate(Number(event.target.value)); syncPlayback(); scheduleSave(); });
+$('#timeline-position').addEventListener('input', event => seek(event.target.valueAsNumber));
+const timelineSeconds = $('#timeline-seconds');
+function seekTypedTime() {
+  seek(timelineSeconds.valueAsNumber);
+  timelineSeconds.value = Number((preview ?? replay.head).state.timeS.toFixed(9));
+}
+timelineSeconds.addEventListener('change', seekTypedTime);
+timelineSeconds.addEventListener('keydown', event => {
+  if (event.key === 'Enter') { event.preventDefault(); seekTypedTime(); }
+});
+$('#timeline-first').addEventListener('click', () => seek(replay.start.state.timeS));
+$('#timeline-live').addEventListener('click', () => seek(replay.head.state.timeS));
+$('#restart-run').addEventListener('click', restartCurrentRun);
+for (const event of $$('.timeline-events button')) event.addEventListener('click', () => seek(Number(event.dataset.time)));
 $$('[data-mode]').forEach(button => button.addEventListener('click', () => { view.mode = button.dataset.mode; syncControls(); refresh(true); scheduleSave(); }));
 $$('[data-layer]').forEach(input => input.addEventListener('change', () => { if (input.dataset.layer === 'housing' && !input.checked) scene?.endInspection?.(); view.layers[input.dataset.layer] = input.checked; refresh(true); scheduleSave(); }));
 $('#labels').addEventListener('change', event => { view.labels = event.target.checked; refresh(true); scheduleSave(); }); $('#current-arrows').addEventListener('change', event => { view.currentArrows = event.target.checked; refresh(true); scheduleSave(); });
@@ -347,16 +460,16 @@ desktop?.onCommand(command => { if (busy) return; if (command === 'new-project')
 window.addEventListener('keydown', event => { if (event.code !== 'Space' || event.repeat || event.defaultPrevented || event.isComposing || event.ctrlKey || event.altKey || event.metaKey || event.target.isContentEditable || event.target.closest('input,select,textarea,button,summary,dialog,[contenteditable=true]')) return; event.preventDefault(); toggle(); });
 window.addEventListener('beforeunload', saveLocal); document.addEventListener('visibilitychange', () => { if (document.hidden) { stop(); saveLocal(); } });
 window.motorLab = {
-  getState: () => structuredClone({ state, snapshot, view, playbackRate, running, trace, comparison, focused, inspection: scene?.getInspection?.() ?? null, detail: motorDetail(state, snapshot) }),
+  getState: () => structuredClone({ state, snapshot, observed: (preview ?? replay.head).state, view, playbackRate, running, trace, comparison, focused, inspection: scene?.getInspection?.() ?? null, detail: motorDetail(state, snapshot) }),
   project: () => structuredClone(capture()), loadProject: contents => { const saved = parseProject(contents); readProject(saved); return structuredClone(capture()); },
-  step: seconds => { stop(); advance(seconds); refresh(true); saveLocal(); return structuredClone({ state, snapshot }); },
+  step: seconds => { stop(); preview = null; advance(seconds); refresh(true); saveLocal(); return structuredClone({ state, snapshot }); },
   components: () => structuredClone(COMPONENTS), sceneDebug: () => scene?.getDebug() ?? null, guide: () => structuredClone(guide),
 };
 window.render_game_to_text = () => JSON.stringify({ ...window.motorLab.getState(), coordinates: { units: 'SI', axis: '+X is the rotor axis; positive angle follows the right-hand rule', contact: 'brushes fixed; commutator rotates at model angle' } });
 window.advanceTime = milliseconds => {
   if (!Number.isFinite(milliseconds) || milliseconds < 0 || milliseconds > 60000) throw new RangeError('Invalid external clock interval');
   externalClock = true;
-  if (running && !busy) advance(milliseconds / 1000 * playbackRate);
+  if (running && !busy) advancePlayback(milliseconds / 1000 * playbackRate);
   refresh(true); lastFrame = performance.now(); return window.motorLab.getState();
 };
 function frame(now) {
@@ -364,7 +477,11 @@ function frame(now) {
     try {
       const elapsed = Math.max(0, now - lastFrame) / 1000 * playbackRate;
       if (elapsed > MAX_STEP_SECONDS) { stop(); toast('긴 대기 후 실험을 일시정지했습니다. 재생으로 이어가세요.'); }
-      else { advance(elapsed); scene?.update(snapshot, view); if (now - lastReadout >= 80 || !running) { refresh(false); lastReadout = now; } if (now - lastAutosave >= 1000) { saveLocal(); lastAutosave = now; } }
+      else {
+        advancePlayback(elapsed);
+        if (now - lastReadout >= 33 || !running) { refresh(true); lastReadout = now; }
+        if (now - lastAutosave >= 1000) { saveLocal(); lastAutosave = now; }
+      }
     } catch (error) { stop(); toast(`계산을 일시정지했습니다. ${error.message}`); }
   }
   lastFrame = now; requestAnimationFrame(frame);
